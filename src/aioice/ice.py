@@ -471,6 +471,7 @@ class Connection:
         self._check_list: list[CandidatePair] = []
         self._check_list_done = False
         self._check_list_state: asyncio.Queue[int] = asyncio.Queue()
+        self._gather_task: asyncio.Task[None] | None = None
         # Bound the memory used until connect(), dropping the oldest check.
         self._early_checks: deque[
             tuple[stun.Message, tuple[str, int], StunProtocol]
@@ -607,7 +608,15 @@ class Connection:
         Gather local candidates.
 
         You **must** call this coroutine before calling :meth:`connect`.
+
+        If the connection is closed, before or during gathering, a
+        `ConnectionError` is raised. Gathering cannot be resumed once cancelled,
+        so the connection must then be closed.
         """
+        # Sockets bound now would not be released by close().
+        if self._closing:
+            raise ConnectionError("Cannot gather candidates, connection closed")
+
         if not self._local_candidates_start:
             self._local_candidates_start = True
 
@@ -623,13 +632,17 @@ class Connection:
                     "No candidates gathered with the relay transport policy, "
                     "as there is no TURN server"
                 )
-            coros = [
-                self.get_component_candidates(component=component, addresses=addresses)
-                for component in self._components
-            ]
-            for candidates in await asyncio.gather(*coros):
-                self._local_candidates += candidates
-            self._local_candidates_end = True
+
+            # Run gathering in a task of our own, so that close() can stop it.
+            self._gather_task = asyncio.create_task(self._gather_candidates(addresses))
+            try:
+                await self._gather_task
+            except asyncio.CancelledError:
+                current_task = asyncio.current_task()
+                assert current_task is not None
+                if self._gather_task.cancelled() and not current_task.cancelling():
+                    raise ConnectionError("Connection closed during gathering")
+                raise
 
     def get_default_candidate(self, component: int) -> Candidate | None:
         """
@@ -736,6 +749,12 @@ class Connection:
             task.cancel()
         if tasks:
             await asyncio.wait(tasks)
+
+        # Stop gathering before its sockets are closed, so that it does not add
+        # any after.
+        if self._gather_task is not None and not self._gather_task.done():
+            self._gather_task.cancel()
+            await asyncio.wait([self._gather_task])
 
         # Unreference mDNS.
         await unref_mdns_protocol(self)
@@ -1187,6 +1206,15 @@ class Connection:
                 return c
         return None
 
+    async def _gather_candidates(self, addresses: list[str]) -> None:
+        coros = [
+            self.get_component_candidates(component=component, addresses=addresses)
+            for component in self._components
+        ]
+        for candidates in await asyncio.gather(*coros):
+            self._local_candidates += candidates
+        self._local_candidates_end = True
+
     async def get_component_candidates(
         self, component: int, addresses: list[str], timeout: int = 5
     ) -> list[Candidate]:
@@ -1210,6 +1238,7 @@ class Connection:
                 self.__log_info("Could not bind to %s - %s", address, exc)
                 continue
             host_protocols.append(protocol)
+            self._protocols.append(protocol)
 
             # Add the host candidate.
             candidate_address = protocol.transport.get_extra_info("sockname")
@@ -1223,7 +1252,6 @@ class Connection:
                 type="host",
             )
             candidates.append(protocol.local_candidate)
-        self._protocols += host_protocols
 
         tasks: list[asyncio.Task[tuple[Candidate, StunProtocol | None]]] = []
 
@@ -1258,15 +1286,22 @@ class Connection:
 
         # Run tasks in parallel and handle exceptions.
         if len(tasks):
-            done, pending = await asyncio.wait(tasks, timeout=timeout)
-            for task in done:
-                if task.exception() is None:
-                    candidate, relay_protocol = task.result()
-                    candidates.append(candidate)
-                    if relay_protocol is not None:
-                        self._protocols.append(relay_protocol)
-            for task in pending:
-                task.cancel()
+            try:
+                await asyncio.wait(tasks, timeout=timeout)
+            finally:
+                # However the wait ends, keep the relays obtained for close() to
+                # release and stop the queries left, before awaiting anything.
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                    elif not task.cancelled() and task.exception() is None:
+                        candidate, relay_protocol = task.result()
+                        candidates.append(candidate)
+                        if relay_protocol is not None:
+                            self._protocols.append(relay_protocol)
+
+                # Wait for the cancelled queries to close their sockets.
+                await asyncio.wait(tasks)
 
         return candidates
 
