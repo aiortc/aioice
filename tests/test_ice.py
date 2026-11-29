@@ -11,7 +11,7 @@ from unittest import mock
 
 import ifaddr
 
-from aioice import Candidate, TransportPolicy, ice, mdns, stun
+from aioice import Candidate, TransportPolicy, ice, mdns, stun, turn
 
 from .turnserver import run_turn_server
 from .utils import (
@@ -51,6 +51,87 @@ async def add_mdns_candidates(
 async def delay(coro: Callable[[], Coroutine[None, None, None]]) -> None:
     await asyncio.sleep(1)
     await coro()
+
+
+def aioice_tasks() -> list[str]:
+    """
+    Return the names of the tasks running aioice code, besides the current one.
+    """
+    package = os.path.dirname(ice.__file__)
+    names = []
+    for task in asyncio.all_tasks():
+        coro = task.get_coro()
+        code = getattr(coro, "cr_code", None)
+        if (
+            task is not asyncio.current_task()
+            and code is not None
+            and code.co_filename.startswith(package)
+        ):
+            names.append(code.co_qualname)
+    return names
+
+
+@contextlib.contextmanager
+def hold_turn_allocations(
+    on_allocated: Callable[[], object] = lambda: None,
+) -> Iterator[asyncio.Queue[asyncio.Event]]:
+    """
+    Hold each TURN allocation until the event queued for it is set, and call
+    `on_allocated` once the allocation succeeds.
+    """
+    held: asyncio.Queue[asyncio.Event] = asyncio.Queue()
+    real_connect = turn.TurnClientMixin.connect
+
+    async def connect(self: turn.TurnClientMixin) -> tuple[str, int]:
+        proceed = asyncio.Event()
+        held.put_nowait(proceed)
+        await proceed.wait()
+        relayed_address = await real_connect(self)
+        on_allocated()
+        return relayed_address
+
+    with mock.patch.object(turn.TurnClientMixin, "connect", connect):
+        yield held
+
+
+@contextlib.contextmanager
+def signal_component_gathered(conn: ice.Connection) -> Iterator[asyncio.Event]:
+    """
+    Set the event each time the candidates of a component have been gathered.
+    """
+    gathered = asyncio.Event()
+    real_get_component_candidates = conn.get_component_candidates
+
+    async def get_component_candidates(**kwargs: Any) -> list[Candidate]:
+        candidates = await real_get_component_candidates(**kwargs)
+        gathered.set()
+        return candidates
+
+    with mock.patch.object(conn, "get_component_candidates", get_component_candidates):
+        yield gathered
+
+
+@contextlib.contextmanager
+def spy_turn_transports(
+    turn_address: tuple[str, int],
+) -> Iterator[list[asyncio.BaseTransport]]:
+    """
+    Record the transports connected to the TURN server.
+    """
+    loop = asyncio.get_running_loop()
+    real_create_datagram_endpoint = loop.create_datagram_endpoint
+    transports: list[asyncio.BaseTransport] = []
+
+    async def create_datagram_endpoint(
+        *args: Any, **kwargs: Any
+    ) -> tuple[asyncio.BaseTransport, asyncio.BaseProtocol]:
+        transport, protocol = await real_create_datagram_endpoint(*args, **kwargs)
+        if kwargs.get("remote_addr") == turn_address:
+            transports.append(transport)
+        return transport, protocol
+
+    with mock.patch.object(loop, "create_datagram_endpoint", create_datagram_endpoint):
+        yield transports
 
 
 @contextlib.contextmanager
@@ -2712,6 +2793,307 @@ class IceConnectionTest(unittest.TestCase):
         )
         self.assertEqual(len(conn_a.remote_candidates), 0)
         self.assertEqual(conn_a._remote_candidates_end, False)
+
+    @asynctest
+    async def test_gather_candidates_cancel_after_turn_allocation(self) -> None:
+        """
+        Cancelling candidate gathering just after a TURN allocation succeeds
+        keeps the relay, so closing the connection deletes the allocation.
+        """
+        loop = asyncio.get_running_loop()
+
+        async with run_turn_server(users={"foo": "bar"}) as turn_server:
+            conn = ice.Connection(
+                ice_controlling=True,
+                turn_server=turn_server.udp_address,
+                turn_username="foo",
+                turn_password="bar",
+            )
+
+            # Cancel gathering before it handles the allocation's result.
+            with hold_turn_allocations(
+                on_allocated=lambda: loop.call_soon(gather_task.cancel)
+            ) as held:
+                gather_task = asyncio.create_task(conn.gather_candidates())
+                (await held.get()).set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await gather_task
+            self.assertEqual(len(turn_server.allocations), 1)
+
+            await conn.close()
+            self.assertEqual(turn_server.allocations, {})
+
+    @asynctest
+    async def test_gather_candidates_cancel_then_close(self) -> None:
+        """
+        Cancelling candidate gathering just after a TURN allocation succeeds,
+        then closing the connection at once, deletes the allocation.
+        """
+        loop = asyncio.get_running_loop()
+        closing: list[asyncio.Future[None]] = []
+
+        def cancel_and_close() -> None:
+            # Close the connection without waiting for gathering to be cancelled.
+            gather_task.cancel()
+            closing.append(asyncio.ensure_future(conn.close()))
+
+        async with run_turn_server(users={"foo": "bar"}) as turn_server:
+            conn = ice.Connection(
+                ice_controlling=True,
+                turn_server=turn_server.udp_address,
+                turn_username="foo",
+                turn_password="bar",
+            )
+            with hold_turn_allocations(
+                on_allocated=lambda: loop.call_soon(cancel_and_close)
+            ) as held:
+                gather_task = asyncio.create_task(conn.gather_candidates())
+                (await held.get()).set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await gather_task
+                await closing[0]
+
+            self.assertEqual(aioice_tasks(), [])
+            self.assertEqual(turn_server.allocations, {})
+
+    @asynctest
+    async def test_gather_candidates_cancel_while_binding(self) -> None:
+        """
+        Cancelling candidate gathering while it binds a host socket closes the
+        sockets bound before, once the connection is closed.
+        """
+        loop = asyncio.get_running_loop()
+        real_create_datagram_endpoint = loop.create_datagram_endpoint
+        transports: list[asyncio.BaseTransport] = []
+
+        async def create_datagram_endpoint(
+            *args: Any, **kwargs: Any
+        ) -> tuple[asyncio.BaseTransport, asyncio.BaseProtocol]:
+            # Cancel gathering while the second host socket is being bound.
+            if transports:
+                gather_task.cancel()
+            transport, protocol = await real_create_datagram_endpoint(*args, **kwargs)
+            transports.append(transport)
+            return transport, protocol
+
+        conn = ice.Connection(ice_controlling=True)
+        with (
+            mock.patch(
+                "aioice.ice.get_host_addresses",
+                return_value=["127.0.0.1", "127.0.0.1"],
+            ),
+            mock.patch.object(
+                loop, "create_datagram_endpoint", create_datagram_endpoint
+            ),
+        ):
+            gather_task = asyncio.create_task(conn.gather_candidates())
+            with self.assertRaises(asyncio.CancelledError):
+                await gather_task
+        self.assertEqual(len(transports), 1)
+
+        await conn.close()
+        self.assertTrue(transports[0].is_closing())
+
+    @asynctest
+    async def test_gather_candidates_cancel_with_turn_server(self) -> None:
+        """
+        Cancelling candidate gathering while a TURN allocation is pending, for
+        instance by a timeout in the application, closes the socket connected
+        to the TURN server.
+        """
+        loop = asyncio.get_running_loop()
+
+        # Run a TURN server which never responds.
+        turn_server, _ = await loop.create_datagram_endpoint(
+            asyncio.DatagramProtocol, local_addr=("127.0.0.1", 0)
+        )
+        turn_address = turn_server.get_extra_info("sockname")
+
+        conn = ice.Connection(
+            ice_controlling=True,
+            turn_server=turn_address,
+            turn_username="foo",
+            turn_password="bar",
+        )
+        with spy_turn_transports(turn_address) as turn_transports:
+            with self.assertRaises(TimeoutError):
+                async with asyncio.timeout(0.5):
+                    await conn.gather_candidates()
+
+        # The socket is closed and no task is left, without waiting for close().
+        self.assertEqual(len(turn_transports), 1)
+        self.assertTrue(turn_transports[0].is_closing())
+        self.assertEqual(aioice_tasks(), [])
+
+        await conn.close()
+        turn_server.close()
+
+    @asynctest
+    async def test_gather_candidates_close_while_binding(self) -> None:
+        """
+        Closing the connection while candidate gathering binds a host socket
+        stops gathering and closes the sockets bound before.
+        """
+        loop = asyncio.get_running_loop()
+        real_create_datagram_endpoint = loop.create_datagram_endpoint
+        transports: list[asyncio.BaseTransport] = []
+        binding = asyncio.Event()
+
+        async def create_datagram_endpoint(
+            *args: Any, **kwargs: Any
+        ) -> tuple[asyncio.BaseTransport, asyncio.BaseProtocol]:
+            # Hold the second host socket.
+            if transports:
+                binding.set()
+                await asyncio.Future()
+            transport, protocol = await real_create_datagram_endpoint(*args, **kwargs)
+            transports.append(transport)
+            return transport, protocol
+
+        conn = ice.Connection(ice_controlling=True)
+        with (
+            mock.patch(
+                "aioice.ice.get_host_addresses",
+                return_value=["127.0.0.1", "127.0.0.1"],
+            ),
+            mock.patch.object(
+                loop, "create_datagram_endpoint", create_datagram_endpoint
+            ),
+        ):
+            gather_task = asyncio.create_task(conn.gather_candidates())
+            await binding.wait()
+            await conn.close()
+            with self.assertRaises(ConnectionError):
+                async with asyncio.timeout(1):
+                    await gather_task
+
+        self.assertEqual(len(transports), 1)
+        self.assertTrue(transports[0].is_closing())
+        self.assertEqual(conn.local_candidates, [])
+        self.assertEqual(aioice_tasks(), [])
+
+    @asynctest
+    async def test_gather_candidates_close_with_turn_server(self) -> None:
+        """
+        Closing the connection while a TURN allocation is pending stops
+        gathering and closes the socket connected to the TURN server.
+        """
+        async with run_turn_server(users={"foo": "bar"}) as turn_server:
+            conn = ice.Connection(
+                ice_controlling=True,
+                turn_server=turn_server.udp_address,
+                turn_username="foo",
+                turn_password="bar",
+            )
+            with (
+                spy_turn_transports(turn_server.udp_address) as turn_transports,
+                hold_turn_allocations() as held,
+            ):
+                gather_task = asyncio.create_task(conn.gather_candidates())
+                await held.get()
+
+                await conn.close()
+                with self.assertRaises(ConnectionError):
+                    async with asyncio.timeout(1):
+                        await gather_task
+
+            self.assertEqual(len(turn_transports), 1)
+            self.assertTrue(turn_transports[0].is_closing())
+            self.assertEqual(aioice_tasks(), [])
+            self.assertEqual(turn_server.allocations, {})
+            self.assertEqual(conn.local_candidates, [])
+
+    @asynctest
+    async def test_gather_candidates_close_with_two_components(self) -> None:
+        """
+        Closing the connection while a component allocates deletes the TURN
+        allocation of a component which completed before.
+        """
+        async with run_turn_server(users={"foo": "bar"}) as turn_server:
+            conn = ice.Connection(
+                ice_controlling=True,
+                components=2,
+                turn_server=turn_server.udp_address,
+                turn_username="foo",
+                turn_password="bar",
+            )
+            with (
+                hold_turn_allocations() as held,
+                signal_component_gathered(conn) as component_gathered,
+            ):
+                gather_task = asyncio.create_task(conn.gather_candidates())
+                proceed_1 = await held.get()
+                await held.get()
+
+                # Let the first component complete, then close the connection
+                # while the second one is still allocating.
+                proceed_1.set()
+                await component_gathered.wait()
+                self.assertEqual(len(turn_server.allocations), 1)
+                await conn.close()
+                with self.assertRaises(ConnectionError):
+                    await gather_task
+
+            self.assertEqual(aioice_tasks(), [])
+            self.assertEqual(turn_server.allocations, {})
+            self.assertEqual(conn.local_candidates, [])
+
+    @asynctest
+    async def test_gather_candidates_after_close(self) -> None:
+        """
+        Gathering candidates once the connection is closed raises an error and
+        binds no socket.
+        """
+        loop = asyncio.get_running_loop()
+
+        conn = ice.Connection(ice_controlling=True)
+        await conn.close()
+
+        with mock.patch.object(
+            loop, "create_datagram_endpoint", wraps=loop.create_datagram_endpoint
+        ) as mock_create:
+            with self.assertRaises(ConnectionError):
+                await conn.gather_candidates()
+        mock_create.assert_not_called()
+        self.assertEqual(conn.local_candidates, [])
+
+    @asynctest
+    async def test_gather_candidates_timeout_with_turn_server(self) -> None:
+        """
+        When the TURN server does not answer within the gathering timeout, the
+        server-reflexive candidate is kept and the socket connected to the TURN
+        server is closed.
+        """
+        loop = asyncio.get_running_loop()
+
+        # Run a TURN server which never responds.
+        turn_server, _ = await loop.create_datagram_endpoint(
+            asyncio.DatagramProtocol, local_addr=("127.0.0.1", 0)
+        )
+        turn_address = turn_server.get_extra_info("sockname")
+
+        async with run_turn_server() as stun_server:
+            conn = ice.Connection(
+                ice_controlling=True,
+                stun_server=stun_server.udp_address,
+                turn_server=turn_address,
+                turn_username="foo",
+                turn_password="bar",
+            )
+            # Bind to the STUN server's address, as Windows does not route from
+            # the loopback address to another one.
+            with spy_turn_transports(turn_address) as turn_transports:
+                candidates = await conn.get_component_candidates(
+                    component=1, addresses=[stun_server.udp_address[0]], timeout=1
+                )
+
+            self.assertEqual([c.type for c in candidates], ["host", "srflx"])
+            self.assertEqual(len(turn_transports), 1)
+            self.assertTrue(turn_transports[0].is_closing())
+            self.assertEqual(aioice_tasks(), [])
+
+            await conn.close()
+        turn_server.close()
 
     @mock.patch("asyncio.base_events.BaseEventLoop.create_datagram_endpoint")
     @asynctest
